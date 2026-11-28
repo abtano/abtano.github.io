@@ -6919,7 +6919,140 @@ ${escapeHtml(m.summary || '')}</div>
     let lastLiveUsdFetchTs = 0;
     let liveUsdFetchInFlight = false;
 
-    function applyLiveUsdRateSilently(newRate) {
+    function parseTomanRateClient(raw) {
+      if (raw === null || raw === undefined || raw === '') return 0;
+      const clean = toEnglishDigits(String(raw)).replace(/[^0-9]/g, '');
+      if (!clean) return 0;
+      const n = parseInt(clean, 10);
+      if (isNaN(n) || n < 10000 || n > 50000000) return 0;
+      return n;
+    }
+
+    function parseAlanchandUsdHtmlClient(htmlText) {
+      if (!htmlText || typeof htmlText !== 'string') return 0;
+      try {
+        const doc = new DOMParser().parseFromString(htmlText, 'text/html');
+
+        // Layer 1: Live sell element <b data-live="c.usd" data-f="s">
+        const sellEl = doc.querySelector('[data-live="c.usd"][data-f="s"]');
+        let rate = parseTomanRateClient(sellEl && sellEl.textContent);
+        if (rate) return rate;
+
+        // Layer 2: Calculator input#calc-tmn (data-price or value)
+        const calcInput = doc.querySelector('#calc-tmn');
+        if (calcInput) {
+          rate = parseTomanRateClient(calcInput.getAttribute('data-price') || calcInput.getAttribute('value'));
+          if (rate) return rate;
+        }
+
+        // Layer 3: Schema.org JSON-LD Product offer (IRR / 10 -> Toman)
+        const ldScripts = doc.querySelectorAll('script[type="application/ld+json"]');
+        for (const sc of ldScripts) {
+          try {
+            const obj = JSON.parse((sc.textContent || '').trim());
+            const items = Array.isArray(obj) ? obj : [obj];
+            for (const it of items) {
+              if (!it || it['@type'] !== 'Product') continue;
+              const sku = String(it.sku || '').toUpperCase();
+              const offer = it.offers || {};
+              const urlStr = String(offer.url || it.url || '').toLowerCase();
+              if (sku === 'USD' || urlStr.includes('/usd')) {
+                const rawP = toEnglishDigits(String(offer.price || '')).replace(/[^0-9]/g, '');
+                const numP = parseInt(rawP, 10);
+                if (!isNaN(numP) && numP > 0) {
+                  const curr = String(offer.priceCurrency || '').toUpperCase();
+                  rate = parseTomanRateClient(curr === 'IRR' ? Math.round(numP / 10) : numP);
+                  if (rate) return rate;
+                }
+              }
+            }
+          } catch (e) {}
+        }
+
+        // Layer 4: Meta description / og:description
+        const metaEls = doc.querySelectorAll('meta[name="description"], meta[property="og:description"], meta[name="twitter:description"]');
+        for (const meta of metaEls) {
+          const content = meta.getAttribute('content') || '';
+          const m = content.match(/([۰-۹٠-٩0-9][۰-۹٠-٩0-9,،٬]{4,12})\s*(?:تومان|Toman)/i);
+          if (m) {
+            rate = parseTomanRateClient(m[1]);
+            if (rate) return rate;
+          }
+        }
+
+        // Layer 5: #tmn calculator result span
+        const tmnEl = doc.querySelector('#tmn');
+        rate = parseTomanRateClient(tmnEl && tmnEl.textContent);
+        if (rate) return rate;
+      } catch (e) {}
+
+      // Layer 6: Embedded chart dataset fullPriceData (regex fallback, immune to DOM structure)
+      try {
+        const fp = htmlText.match(/fullPriceData\s*=\s*(\[[\s\S]*?\])\s*;/);
+        if (fp) {
+          const arr = JSON.parse(fp[1]);
+          if (Array.isArray(arr) && arr.length > 0) {
+            const r = parseTomanRateClient(arr[arr.length - 1] && arr[arr.length - 1].price);
+            if (r) return r;
+          }
+        }
+      } catch (e) {}
+
+      return 0;
+    }
+
+    async function fetchTextWithTimeout(url, timeoutMs = 8000, headers = {}) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { cache: 'no-store', signal: controller.signal, headers });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.text();
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function crawlLiveUsdRateInBrowser() {
+      const ALANCHAND_FA = 'https://alanchand.com/currencies-price/usd';
+      const ALANCHAND_EN = 'https://alanchand.com/en/currencies-price/usd';
+
+      const tryHtmlUrl = async (url) => {
+        const text = await fetchTextWithTimeout(url, 8000, { 'Accept': 'text/html' });
+        const rate = parseAlanchandUsdHtmlClient(text);
+        if (rate >= 10000) return rate;
+        throw new Error('No rate parsed');
+      };
+
+      const tryPricetoDay = async () => {
+        const text = await fetchTextWithTimeout('https://api.priceto.day/v1/latest/irr/usd', 7000, { 'Accept': 'application/json' });
+        const data = JSON.parse(text);
+        const toman = parseTomanRateClient(Math.round((Number(data && data.price) || 0) / 10));
+        if (toman >= 10000) return toman;
+        throw new Error('Invalid priceto.day rate');
+      };
+
+      // Stage 1: Race AllOrigins proxy (Alanchand FA) + Direct Alanchand FA + priceto.day simultaneously -> fastest valid wins!
+      try {
+        return await Promise.any([
+          tryHtmlUrl('https://api.allorigins.win/raw?url=' + encodeURIComponent(ALANCHAND_FA)),
+          tryHtmlUrl(ALANCHAND_FA),
+          tryPricetoDay()
+        ]);
+      } catch (e) {}
+
+      // Stage 2: Secondary fallbacks (AllOrigins Alanchand EN + corsproxy.io Alanchand FA)
+      try {
+        return await Promise.any([
+          tryHtmlUrl('https://api.allorigins.win/raw?url=' + encodeURIComponent(ALANCHAND_EN)),
+          tryHtmlUrl('https://corsproxy.io/?url=' + encodeURIComponent(ALANCHAND_FA))
+        ]);
+      } catch (e) {}
+
+      return 0;
+    }
+
+    function applyLiveUsdRateSilently(newRate, persistToCloud = false) {
       const r = Number(newRate) || 0;
       if (r < 10000 || r > 50000000 || !appState || !appState.settings) return;
       const changed = Number(appState.settings.usdExchangeRate) !== r;
@@ -6941,29 +7074,19 @@ ${escapeHtml(m.summary || '')}</div>
       }
 
       if (changed) {
-        try {
-          if (currentUserSession && currentUserSession.token) {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-          }
-        } catch (e) {}
+        if (persistToCloud && isAdminUser() && currentUserSession && currentUserSession.token) {
+          saveAppState(false, false);
+        } else {
+          try {
+            if (currentUserSession && currentUserSession.token) {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+            }
+          } catch (e) {}
+        }
         if (activeTab === 'inventory' && getCurrentUserAllowedTabs().includes('inventory')) {
           renderInventoryView();
         }
       }
-    }
-
-    async function fetchLiveUsdRateFromBrowserFallback() {
-      // CORS-enabled public fallback (TGJU free-market USD in Rials -> divide by 10 for Toman)
-      try {
-        const resp = await fetch('https://api.priceto.day/v1/latest/irr/usd', { cache: 'no-store' });
-        if (resp && resp.ok) {
-          const data = await resp.json();
-          const rawIrr = Number(data && data.price) || 0;
-          const toman = Math.round(rawIrr / 10);
-          if (toman >= 10000 && toman <= 50000000) return toman;
-        }
-      } catch (e) {}
-      return 0;
     }
 
     async function fetchLiveUsdRateSilently(force = false, showNotice = false) {
@@ -6974,45 +7097,24 @@ ${escapeHtml(m.summary || '')}</div>
       const needsRefresh = force || curSavedRate <= 100000 || (Date.now() - lastLiveUsdFetchTs >= 180000);
       if (!needsRefresh) return;
 
-      const url = getStoredCloudApiUrl();
-      const syncSess = getEffectiveSyncSession();
+      const refreshBtn = document.getElementById('btnRefreshLiveUsd');
+      if (refreshBtn) refreshBtn.classList.add('animate-spin');
+
       liveUsdFetchInFlight = true;
-      let fetchedRate = 0;
-
       try {
-        if (url && syncSess && syncSess.username && syncSess.token) {
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'getUsdRate',
-              username: syncSess.username,
-              token: syncSess.token,
-              force: Boolean(force)
-            })
-          });
-          const data = await res.json();
-          if (data && data.ok && Number(data.liveUsdRate) >= 10000) {
-            fetchedRate = Number(data.liveUsdRate);
+        const fetchedRate = await crawlLiveUsdRateInBrowser();
+        if (fetchedRate >= 10000) {
+          applyLiveUsdRateSilently(fetchedRate, true);
+          if (showNotice) {
+            showToast(`نرخ لحظه‌ای دلار بروزرسانی شد: ${formatCurrency(fetchedRate)} تومان`);
           }
+        } else if (showNotice) {
+          showToast('دریافت نرخ لحظه‌ای دلار ناموفق بود؛ می‌توانید نرخ را به صورت دستی وارد کنید.', 'error');
         }
-      } catch (e) {}
-
-      // If server returned 0 (e.g. Cloudflare blocked Apps Script or old deployment), use CORS-enabled browser fallback
-      if (fetchedRate < 10000) {
-        fetchedRate = await fetchLiveUsdRateFromBrowserFallback();
+      } finally {
+        liveUsdFetchInFlight = false;
+        if (refreshBtn) refreshBtn.classList.remove('animate-spin');
       }
-
-      if (fetchedRate >= 10000) {
-        applyLiveUsdRateSilently(fetchedRate);
-        if (showNotice) {
-          showToast(`نرخ لحظه‌ای دلار بروزرسانی شد: ${formatCurrency(fetchedRate)} تومان`);
-        }
-      } else if (showNotice) {
-        showToast('دریافت نرخ لحظه‌ای دلار ناموفق بود؛ می‌توانید نرخ را به صورت دستی وارد کنید.', 'error');
-      }
-
-      liveUsdFetchInFlight = false;
     }
 
         // REMOTE SERVER SYNC ENGINE (v8.0 Queue-Safe, Merge-First & Anti-Wipeout)
@@ -7429,6 +7531,7 @@ ${escapeHtml(m.summary || '')}</div>
             clearLocalStateDirty();
             switchTab(currentUserSession.role === 'admin' ? 'dashboard' : 'my-portal');
             renderAll();
+            fetchLiveUsdRateSilently(false);
             showToast(`خوش آمدید ${currentUserSession.displayName}!`);
             return;
           } else if (data && !data.ok) {
@@ -8001,8 +8104,8 @@ ${escapeHtml(m.summary || '')}</div>
           }, 2500);
         } else if (hasUnsavedCloudChanges && !cloudSyncInProgress) {
           await pushStateToCloudBackend(true);
-        } else if (ok && Number(lastLiveUsdFetchTs) === 0) {
-          // Fallback if server code.gs is an older deployment that didn't bundle liveUsdRate in syncPull
+        }
+        if (currentUserSession && currentUserSession.token) {
           fetchLiveUsdRateSilently(false);
         }
         return ok;
