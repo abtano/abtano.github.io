@@ -2992,6 +2992,25 @@
     let pendingCloudPushAfterCurrent = false;
     let hasUnsavedCloudChanges = false;
     let cloudPushDebounceTimer = null;
+    let localMutationSeq = 0;
+
+    function bumpEntityTimestamp(entity) {
+      if (!entity) return Date.now();
+      const prev = Number(entity._updatedAt) || 0;
+      const next = Math.max(Date.now(), prev + 1);
+      entity._updatedAt = next;
+      return next;
+    }
+
+    function clearTaskTombstone(task) {
+      if (!task || !appState || !appState.deletedIds || !appState.deletedIds.tasks) return;
+      if (task.id && appState.deletedIds.tasks[task.id]) delete appState.deletedIds.tasks[task.id];
+      if (task._uid && appState.deletedIds.tasks[task._uid]) delete appState.deletedIds.tasks[task._uid];
+    }
+
+    function isAnyModalOpen() {
+      return Array.from(document.querySelectorAll('[id^="modal"]')).some(m => !m.classList.contains('hidden'));
+    }
     let hasCompletedInitialCloudHandshake = false;
     let cachedCloudBackups = [];
 
@@ -4057,9 +4076,19 @@
 
     function performUndo() {
       if (undoStack.length === 0) return;
+      const deletedBeforeUndo = (appState && appState.deletedIds && appState.deletedIds.tasks) ? Object.keys(appState.deletedIds.tasks) : [];
       redoStack.push(JSON.stringify(appState));
       const prev = undoStack.pop();
       appState = normalizeState(JSON.parse(prev));
+      if (deletedBeforeUndo.length > 0 && Array.isArray(appState.tasks)) {
+        const delSet = new Set(deletedBeforeUndo);
+        appState.tasks.forEach(t => {
+          if (t && (delSet.has(t.id) || (t._uid && delSet.has(t._uid)))) {
+            bumpEntityTimestamp(t);
+            clearTaskTombstone(t);
+          }
+        });
+      }
       saveAppState(false, false);
       renderAll();
       updateUndoRedoButtons();
@@ -4234,7 +4263,7 @@
           const digest = JSON.stringify(copyForHash);
           const prevDigest = _entityDigestCache.get(key);
           if (prevDigest !== undefined && prevDigest !== digest) {
-            item._updatedAt = now;
+            item._updatedAt = Math.max(now, (Number(item._updatedAt) || 0) + 1);
           } else if (!item._updatedAt) {
             item._updatedAt = 1;
           }
@@ -4246,6 +4275,9 @@
     function saveAppState(showNotice = true, recordUndo = false, skipCloudPush = false) {
       if (recordUndo) pushUndoSnapshot();
       stampModifiedEntitiesWithTimestamp();
+      if (!skipCloudPush) {
+        localMutationSeq++;
+      }
       try {
         if (currentUserSession && currentUserSession.token) {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
@@ -4535,10 +4567,16 @@
       }
 
       const myEmpId = getCurrentUserEmployeeId();
-      const visibleEmps = isAdminUser()
+      const allowedTabsForEmps = getCurrentUserAllowedTabs();
+      const canSeeAllEmps = isAdminUser() ||
+        allowedTabsForEmps.includes('employees') ||
+        allowedTabsForEmps.includes('tasks') ||
+        allowedTabsForEmps.includes('dashboard') ||
+        allowedTabsForEmps.includes('projects');
+      const visibleEmps = canSeeAllEmps
         ? appState.employees
         : appState.employees.filter(e => e.id === myEmpId);
-      const visibleTasks = isAdminUser()
+      const visibleTasks = (isAdminUser() || allowedTabsForEmps.includes('tasks') || allowedTabsForEmps.includes('dashboard'))
         ? appState.tasks
         : appState.tasks.filter(t => t.assigneeId === myEmpId || (t.coAssignee && findEmployeeIdByName(t.coAssignee) === myEmpId));
 
@@ -4546,19 +4584,62 @@
         ? visibleEmps.map(e => `<option value="${e.id}">${e.name} — ${e.role}</option>`).join('')
         : `<option value="">-- عضو تیم --</option>`;
 
-      document.getElementById('taskFormAssignee').innerHTML = empOptionsHtml;
-      document.getElementById('inlineTaskAssignee').innerHTML = visibleEmps.length > 0
-        ? visibleEmps.map(e => `<option value="${e.id}">${e.name}</option>`).join('')
-        : `<option value="">بدون مسئول</option>`;
+      const taskAssigneeEl = document.getElementById('taskFormAssignee');
+      const prevTaskAssigneeVal = taskAssigneeEl ? taskAssigneeEl.value : '';
+      if (taskAssigneeEl) {
+        taskAssigneeEl.innerHTML = empOptionsHtml;
+        if (prevTaskAssigneeVal) {
+          if (!Array.from(taskAssigneeEl.options).some(o => o.value === prevTaskAssigneeVal)) {
+            const empObj = getEmployeeById(prevTaskAssigneeVal);
+            const extraOpt = document.createElement('option');
+            extraOpt.value = prevTaskAssigneeVal;
+            extraOpt.textContent = empObj.name || prevTaskAssigneeVal;
+            taskAssigneeEl.appendChild(extraOpt);
+          }
+          taskAssigneeEl.value = prevTaskAssigneeVal;
+        }
+      }
+
+      const inlineAssigneeEl = document.getElementById('inlineTaskAssignee');
+      const prevInlineAssigneeVal = inlineAssigneeEl ? inlineAssigneeEl.value : '';
+      if (inlineAssigneeEl) {
+        inlineAssigneeEl.innerHTML = visibleEmps.length > 0
+          ? visibleEmps.map(e => `<option value="${e.id}">${e.name}</option>`).join('')
+          : `<option value="">بدون مسئول</option>`;
+        if (prevInlineAssigneeVal && Array.from(inlineAssigneeEl.options).some(o => o.value === prevInlineAssigneeVal)) {
+          inlineAssigneeEl.value = prevInlineAssigneeVal;
+        }
+      }
 
       const coSelect = document.getElementById('taskFormCoAssigneeSelect');
-      coSelect.innerHTML = `<option value="">-- بدون همکار --</option>` +
-        appState.employees.map(e => `<option value="${e.name}">${e.name} (${e.role})</option>`).join('') +
-        `<option value="__custom__">✍️ سایر / وارد کردن نام دلخواه...</option>`;
+      const prevCoVal = coSelect ? coSelect.value : '';
+      if (coSelect) {
+        coSelect.innerHTML = `<option value="">-- بدون همکار --</option>` +
+          appState.employees.map(e => `<option value="${e.name}">${e.name} (${e.role})</option>`).join('') +
+          `<option value="__custom__">✍️ سایر / وارد کردن نام دلخواه...</option>`;
+        if (prevCoVal && Array.from(coSelect.options).some(o => o.value === prevCoVal)) {
+          coSelect.value = prevCoVal;
+        }
+      }
 
-      document.getElementById('quickLogEmployeeSelect').innerHTML = empOptionsHtml;
-      document.getElementById('quickLogTaskSelect').innerHTML = `<option value="">-- فقط ثبت در پرونده و تایم‌لاین من --</option>` +
-        visibleTasks.map(t => `<option value="${t.id}">[${t.id}] ${t.title}</option>`).join('');
+      const qLogEmpEl = document.getElementById('quickLogEmployeeSelect');
+      const prevQLogEmpVal = qLogEmpEl ? qLogEmpEl.value : '';
+      if (qLogEmpEl) {
+        qLogEmpEl.innerHTML = empOptionsHtml;
+        if (prevQLogEmpVal && Array.from(qLogEmpEl.options).some(o => o.value === prevQLogEmpVal)) {
+          qLogEmpEl.value = prevQLogEmpVal;
+        }
+      }
+
+      const qLogTaskEl = document.getElementById('quickLogTaskSelect');
+      const prevQLogTaskVal = qLogTaskEl ? qLogTaskEl.value : '';
+      if (qLogTaskEl) {
+        qLogTaskEl.innerHTML = `<option value="">-- فقط ثبت در پرونده و تایم‌لاین من --</option>` +
+          visibleTasks.map(t => `<option value="${t.id}">[${t.id}] ${t.title}</option>`).join('');
+        if (prevQLogTaskVal && Array.from(qLogTaskEl.options).some(o => o.value === prevQLogTaskVal)) {
+          qLogTaskEl.value = prevQLogTaskVal;
+        }
+      }
     }
 
     // -------------------------------------------------------------------------
@@ -6961,6 +7042,7 @@ ${escapeHtml(m.summary || '')}</div>
       updateSyncSafetyUI();
       if (badge) badge.textContent = '⏳ در حال همگام‌سازی...';
 
+      const pushMutationSeq = localMutationSeq;
       const runPush = async () => {
         try {
           const slimState = JSON.parse(JSON.stringify(appState));
@@ -6989,8 +7071,9 @@ ${escapeHtml(m.summary || '')}</div>
             if (data.newToken && currentUserSession) {
               updateActiveSessionToken(data.newToken, data.tokenExpiresAt);
             }
-            // Reconcile server-merged state back into local state (unless user made new edits while request was in flight)
-            if (data.state && !pendingCloudPushAfterCurrent) {
+            // Reconcile server-merged state back into local state ONLY if no newer local edits happened while in flight
+            const noNewerLocalEdits = !pendingCloudPushAfterCurrent && (localMutationSeq === pushMutationSeq);
+            if (data.state && noNewerLocalEdits) {
               const keepLogo = appState.settings && appState.settings.customLogo;
               appState = normalizeState(data.state);
               if (keepLogo) appState.settings.customLogo = keepLogo;
@@ -6998,12 +7081,14 @@ ${escapeHtml(m.summary || '')}</div>
               primeEntityDigestCache();
               try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appState)); } catch (e) {}
               renderAll();
+            } else if (localMutationSeq !== pushMutationSeq) {
+              pendingCloudPushAfterCurrent = true;
             }
             if (Array.isArray(data.renumberedTasks) && data.renumberedTasks.length > 0) {
               const msg = data.renumberedTasks.map(r => `${r.oldId} ← ${r.newId}`).join(' ، ');
               showToast(`کد وظیفه جدید برای جلوگیری از تداخل همزمان به [${msg}] تنظیم شد.`, 'info');
             }
-            if (!pendingCloudPushAfterCurrent) {
+            if (noNewerLocalEdits) {
               clearLocalStateDirty();
             }
             if (badge) badge.textContent = 'همگام ✓';
@@ -7092,6 +7177,9 @@ ${escapeHtml(m.summary || '')}</div>
             const localSnapshot = JSON.parse(JSON.stringify(appState));
             appState = normalizeState(data.state);
             smartMergeIntoCurrentState(localSnapshot);
+            if (Number(data.liveUsdRate) >= 10000 && appState && appState.settings) {
+              appState.settings.usdExchangeRate = Number(data.liveUsdRate);
+            }
             saveLocalRollingBackup('ادغام خودکار تغییرات ارسال‌نشده');
             try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appState)); } catch (e) {}
             renderAll();
@@ -7647,7 +7735,17 @@ ${escapeHtml(m.summary || '')}</div>
         document.getElementById('modalTaskTitle').textContent = `✏️ ویرایش وظیفه [${t.id}]`;
         document.getElementById('taskFormId').value = t.id;
         document.getElementById('taskFormTitle').value = t.title;
-        document.getElementById('taskFormAssignee').value = t.assigneeId;
+        const assigneeSelectEl = document.getElementById('taskFormAssignee');
+        if (assigneeSelectEl && t.assigneeId) {
+          if (!Array.from(assigneeSelectEl.options).some(o => o.value === t.assigneeId)) {
+            const empObj = getEmployeeById(t.assigneeId);
+            const opt = document.createElement('option');
+            opt.value = t.assigneeId;
+            opt.textContent = empObj.name || t.assigneeId;
+            assigneeSelectEl.appendChild(opt);
+          }
+          assigneeSelectEl.value = t.assigneeId;
+        }
 
         const coVal = t.coAssignee || '';
         const existsInList = Array.from(coSelect.options).some(opt => opt.value === coVal && coVal !== '__custom__');
@@ -7847,17 +7945,17 @@ ${escapeHtml(m.summary || '')}</div>
 
       // Automatically sync when reopening browser tab from bfcache, switching back to window, or reconnecting internet
       window.addEventListener('pageshow', () => {
-        if (currentUserSession && currentUserSession.token && !cloudSyncInProgress) {
+        if (currentUserSession && currentUserSession.token && !cloudSyncInProgress && !isAnyModalOpen()) {
           autoSyncWithCloudOnOpen(true);
         }
       });
       window.addEventListener('focus', () => {
-        if (currentUserSession && currentUserSession.token && !cloudSyncInProgress) {
+        if (currentUserSession && currentUserSession.token && !cloudSyncInProgress && !isAnyModalOpen()) {
           autoSyncWithCloudOnOpen(true);
         }
       });
       window.addEventListener('online', () => {
-        if (currentUserSession && currentUserSession.token && !cloudSyncInProgress) {
+        if (currentUserSession && currentUserSession.token && !cloudSyncInProgress && !isAnyModalOpen()) {
           autoSyncWithCloudOnOpen(true);
         }
       });
@@ -7879,7 +7977,7 @@ ${escapeHtml(m.summary || '')}</div>
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden' && hasUnsavedCloudChanges && !cloudSyncInProgress) {
           pushStateToCloudBackend(true);
-        } else if (document.visibilityState === 'visible' && currentUserSession && !cloudSyncInProgress && !hasUnsavedCloudChanges) {
+        } else if (document.visibilityState === 'visible' && currentUserSession && !cloudSyncInProgress && !hasUnsavedCloudChanges && !isAnyModalOpen()) {
           pullStateFromCloudBackend(true);
         }
       });
@@ -8944,14 +9042,17 @@ ${escapeHtml(m.summary || '')}</div>
         }
 
         const existingTask = id ? appState.tasks.find(x => x.id === id) : null;
-        const payload = {
+        const selectedAssigneeVal = document.getElementById('taskFormAssignee').value;
+        const resolvedAssigneeId = selectedAssigneeVal || (existingTask && existingTask.assigneeId) || '';
+        const nextUpdatedAt = existingTask ? Math.max(Date.now(), (Number(existingTask._updatedAt) || 0) + 1) : Date.now();
+        const payload = Object.assign({}, existingTask || {}, {
           id: id || generateNextTaskId(),
           _uid: existingTask && existingTask._uid ? existingTask._uid : generateUniqueUid('tsk'),
-          _updatedAt: Date.now(),
+          _updatedAt: nextUpdatedAt,
           _createdClientTs: existingTask && existingTask._createdClientTs ? existingTask._createdClientTs : Date.now(),
           _createdByRole: existingTask && existingTask._createdByRole ? existingTask._createdByRole : (isAdminUser() ? 'admin' : 'employee'),
           title: document.getElementById('taskFormTitle').value.trim(),
-          assigneeId: document.getElementById('taskFormAssignee').value,
+          assigneeId: resolvedAssigneeId,
           coAssignee,
           project: chosenProjectName,
           projectId: matchedProjObj ? matchedProjObj.id : '',
@@ -8967,8 +9068,10 @@ ${escapeHtml(m.summary || '')}</div>
           deadline: toEnglishDigits(document.getElementById('taskFormDeadline').value.trim()),
           description: document.getElementById('taskFormDesc').value.trim(),
           lastNote: document.getElementById('taskFormLastNote').value.trim(),
-          logs: []
-        };
+          logs: (existingTask && Array.isArray(existingTask.logs)) ? existingTask.logs : []
+        });
+
+        clearTaskTombstone(payload);
 
         if (id) {
           const idx = appState.tasks.findIndex(x => x.id === id);
@@ -9243,8 +9346,11 @@ ${escapeHtml(m.summary || '')}</div>
           const task = appState.tasks.find(t => t.id === taskId);
           if (task) {
             pushUndoSnapshot();
+            const oldDl = task.deadline;
             task.deadline = addDaysToJalaliString(task.deadline, days);
-            task._updatedAt = Date.now();
+            bumpEntityTimestamp(task);
+            clearTaskTombstone(task);
+            recordAuditLog('task', `تغییر ددلاین وظیفه [${task.id}] «${task.title}» از ${toPersianDigits(oldDl)} به ${toPersianDigits(task.deadline)}`);
             saveAppState(false, false);
             renderAll();
             showToast(`ددلاین به ${formatJalaliHuman(task.deadline)} منتقل شد.`);
