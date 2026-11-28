@@ -870,6 +870,7 @@
             <span class="font-bold text-emerald-700 dark:text-emerald-300">💵 نرخ مرجع دلار روز:</span>
             <input type="number" id="invUsdRateInput" value="68000" min="1000" step="500" dir="ltr" class="w-24 text-center font-mono font-extrabold rounded px-1.5 py-0.5 text-xs" title="نرخ تبدیل دلار به تومان برای محاسبه ارزش روز و جایگزینی قطعات" />
             <span class="text-[10px] muted-text">تومان</span>
+            <button type="button" id="btnRefreshLiveUsd" class="themed-btn px-1.5 py-0.5 rounded text-[11px] font-bold" title="بروزرسانی لحظه‌ای نرخ دلار از الان‌چند / بازار آزاد">🔄</button>
           </div>
 
           <!-- Sub-View Switcher -->
@@ -5369,6 +5370,39 @@
       return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // Logical exchange-rate multiplier (ضریب نرخ روز = نرخ دلار روز / نرخ دلار زمان خرید)
+    // Protects against Toman depreciation without 2-decimal USD rounding distortion.
+    function getInventoryItemTodayValuation(item, liveUsdRate) {
+      const liveRate = Math.max(1, Number(liveUsdRate) || Number(appState?.settings?.usdExchangeRate) || 68000);
+      const buyRate = Number(item?.exchangeRate) || liveRate;
+      const factor = buyRate > 0 ? (liveRate / buyRate) : 1;
+      const unitBuy = Number(item?.unitPrice) || 0;
+      const totalBuy = Number(item?.totalPrice) || 0;
+      const bomQty = Number(item?.bomQty) || 0;
+
+      const unitTodayToman = (unitBuy > 0 && buyRate > 0)
+        ? Math.round(unitBuy * factor)
+        : Math.round((Number(item?.unitPriceUSD) || 0) * liveRate);
+
+      const totalTodayToman = (totalBuy > 0 && buyRate > 0)
+        ? Math.round(totalBuy * factor)
+        : Math.round((Number(item?.totalPriceUSD) || 0) * liveRate);
+
+      const bomTodayToman = (unitBuy > 0 && buyRate > 0)
+        ? Math.round(bomQty * unitBuy * factor)
+        : Math.round(bomQty * (Number(item?.unitPriceUSD) || 0) * liveRate);
+
+      return {
+        buyRate,
+        liveRate,
+        factor,
+        factorLabel: toPersianDigits(factor.toFixed(2)) + '×',
+        unitTodayToman,
+        totalTodayToman,
+        bomTodayToman
+      };
+    }
+
     function renderInventoryView() {
       const liveUsdRate = Number(appState.settings.usdExchangeRate) || 68000;
       const usdInputEl = document.getElementById('invUsdRateInput');
@@ -5477,6 +5511,7 @@
       const bomItems = appState.inventory.filter(i => i.inBom);
       const bomNetToman = bomItems.reduce((s, i) => s + ((Number(i.bomQty) || 0) * (Number(i.unitPrice) || 0)), 0);
       const bomNetUSD = bomItems.reduce((s, i) => s + ((Number(i.bomQty) || 0) * (Number(i.unitPriceUSD) || 0)), 0);
+      const bomTodayTotalToman = bomItems.reduce((s, i) => s + getInventoryItemTodayValuation(i, liveUsdRate).bomTodayToman, 0);
       const freeStockItemsCount = appState.inventory.filter(i => i.qtyRemaining > 0 && i.status !== 'to-buy').length;
 
       document.getElementById('inventoryKpiStrip').innerHTML = `
@@ -5496,7 +5531,7 @@
         </div>
         <div class="surface-card rounded-xl p-3 border-r-4 border-r-indigo-600">
           <div class="text-[11px] muted-text">ارزش روز ساخت مجدد BOM (دلار روز)</div>
-          <div class="text-sm font-black mt-0.5 text-indigo-600 dark:text-indigo-400">${formatCurrency(Math.round(bomNetUSD * liveUsdRate))} تومان</div>
+          <div class="text-sm font-black mt-0.5 text-indigo-600 dark:text-indigo-400">${formatCurrency(bomTodayTotalToman)} تومان</div>
           <div class="text-[10px] muted-text">با نرخ دلار ${formatCurrency(liveUsdRate)} تومان</div>
         </div>
         <div class="surface-card rounded-xl p-3 border-r-4 border-r-amber-500">
@@ -5529,8 +5564,9 @@
         tbody.innerHTML = items.map(item => {
           const isSelected = selectedInvIds.has(item.id);
           const usedRatio = item.qtyPurchased > 0 ? Math.min(100, Math.round((item.qtyUsed / item.qtyPurchased) * 100)) : 0;
-          const unitTodayToman = Math.round((Number(item.unitPriceUSD) || 0) * liveUsdRate);
-          const totalTodayToman = Math.round((Number(item.totalPriceUSD) || 0) * liveUsdRate);
+          const valToday = getInventoryItemTodayValuation(item, liveUsdRate);
+          const unitTodayToman = valToday.unitTodayToman;
+          const totalTodayToman = valToday.totalTodayToman;
           const txCount = Array.isArray(item.transactions) ? item.transactions.length : 0;
 
           return `
@@ -5580,11 +5616,11 @@
               </td>
               <td class="whitespace-nowrap">
                 <div class="text-xs font-mono font-bold">${formatCurrency(item.unitPrice)} <span class="text-[10px] font-sans font-normal muted-text">تومان (خرید)</span></div>
-                <div class="text-[11px] font-mono font-extrabold text-indigo-600 dark:text-indigo-400 mt-0.5">${formatCurrency(unitTodayToman)} <span class="text-[10px] font-sans font-bold">(به نرخ روز)</span></div>
+                <div class="text-[11px] font-mono font-extrabold text-indigo-600 dark:text-indigo-400 mt-0.5" title="ضریب تعدیل ارزی = نرخ دلار روز (${formatCurrency(valToday.liveRate)}) ÷ نرخ دلار زمان خرید (${formatCurrency(valToday.buyRate)})">${formatCurrency(unitTodayToman)} <span class="text-[10px] font-sans font-bold">(نرخ روز · ضریب ${valToday.factorLabel})</span></div>
               </td>
               <td class="whitespace-nowrap">
                 <div class="text-xs font-mono font-extrabold text-emerald-600 dark:text-emerald-300">${formatCurrency(item.totalPrice)} <span class="text-[10px] font-sans font-normal">تومان (خرید)</span></div>
-                <div class="text-[11px] font-mono font-extrabold text-indigo-600 dark:text-indigo-400 mt-0.5">${formatCurrency(totalTodayToman)} <span class="text-[10px] font-sans font-bold">(به نرخ روز)</span></div>
+                <div class="text-[11px] font-mono font-extrabold text-indigo-600 dark:text-indigo-400 mt-0.5">${formatCurrency(totalTodayToman)} <span class="text-[10px] font-sans font-bold">(نرخ روز · ضریب ${valToday.factorLabel})</span></div>
               </td>
               <td class="whitespace-nowrap space-y-1">
                 <div>${statusBadgeMap[item.status] || escapeHtml(item.status)}</div>
@@ -5617,7 +5653,7 @@
 
       const totalPurchaseToman = bomList.reduce((s, i) => s + ((Number(i.bomQty) || 0) * (Number(i.unitPrice) || 0)), 0);
       const totalPurchaseUSD = bomList.reduce((s, i) => s + ((Number(i.bomQty) || 0) * (Number(i.unitPriceUSD) || 0)), 0);
-      const totalReplacementToman = Math.round(totalPurchaseUSD * liveUsdRate);
+      const totalReplacementToman = bomList.reduce((s, i) => s + getInventoryItemTodayValuation(i, liveUsdRate).bomTodayToman, 0);
       const uniBorrowedList = bomList.filter(i => i.ownership === 'امانی دانشگاه' || i.ownership === 'موجودی آزمایشگاه');
       const uniBorrowedCostToman = uniBorrowedList.reduce((s, i) => s + ((Number(i.bomQty) || 0) * (Number(i.unitPrice) || 0)), 0);
 
@@ -5658,7 +5694,8 @@
         const bomQty = Number(item.bomQty) || 0;
         const rowToman = Math.round(bomQty * (Number(item.unitPrice) || 0));
         const rowUSD = bomQty * (Number(item.unitPriceUSD) || 0);
-        const rowReplaceToman = Math.round(rowUSD * liveUsdRate);
+        const rowVal = getInventoryItemTodayValuation(item, liveUsdRate);
+        const rowReplaceToman = rowVal.bomTodayToman;
         const isBorrowed = item.ownership === 'امانی دانشگاه';
 
         return `
@@ -6132,10 +6169,11 @@
       document.getElementById('invHistProject').textContent = `${item.project || '-'}${item.usedFor && item.usedFor !== item.project ? ' • ' + item.usedFor : ''}`;
       document.getElementById('invHistStockSummary').textContent = `کل ورودی: ${toPersianDigits(item.qtyPurchased)} ${item.unit} | مصرف: ${toPersianDigits(item.qtyUsed)} | مانده در انبار: ${toPersianDigits(item.qtyRemaining)} ${item.unit}`;
 
-      const unitToday = Math.round((Number(item.unitPriceUSD) || 0) * liveUsdRate);
-      const totalToday = Math.round((Number(item.totalPriceUSD) || 0) * liveUsdRate);
-      document.getElementById('invHistUnitPrices').textContent = `${formatCurrency(item.unitPrice)} ت (خرید) | ${formatCurrency(unitToday)} ت (روز) [${formatUSD(item.unitPriceUSD)}]`;
-      document.getElementById('invHistTotalPrices').textContent = `${formatCurrency(item.totalPrice)} ت (خرید) | ${formatCurrency(totalToday)} ت (روز) [${formatUSD(item.totalPriceUSD)}]`;
+      const histVal = getInventoryItemTodayValuation(item, liveUsdRate);
+      const unitToday = histVal.unitTodayToman;
+      const totalToday = histVal.totalTodayToman;
+      document.getElementById('invHistUnitPrices').textContent = `${formatCurrency(item.unitPrice)} ت (خرید) | ${formatCurrency(unitToday)} ت (روز · ضریب ${histVal.factorLabel}) [${formatUSD(item.unitPriceUSD)}]`;
+      document.getElementById('invHistTotalPrices').textContent = `${formatCurrency(item.totalPrice)} ت (خرید) | ${formatCurrency(totalToday)} ت (روز · ضریب ${histVal.factorLabel}) [${formatUSD(item.totalPriceUSD)}]`;
       document.getElementById('invHistSpecsAndNotes').textContent = `${item.specs || '-'}${item.notes ? ' — توضیحات: ' + item.notes : ''}`;
 
       document.getElementById('invTxItemId').value = item.id;
@@ -6883,7 +6921,7 @@ ${escapeHtml(m.summary || '')}</div>
 
     function applyLiveUsdRateSilently(newRate) {
       const r = Number(newRate) || 0;
-      if (r < 10000 || r > 5000000 || !appState || !appState.settings) return;
+      if (r < 10000 || r > 50000000 || !appState || !appState.settings) return;
       const changed = Number(appState.settings.usdExchangeRate) !== r;
       appState.settings.usdExchangeRate = r;
       lastLiveUsdFetchTs = Date.now();
@@ -6914,36 +6952,67 @@ ${escapeHtml(m.summary || '')}</div>
       }
     }
 
-    async function fetchLiveUsdRateSilently(force = false) {
+    async function fetchLiveUsdRateFromBrowserFallback() {
+      // CORS-enabled public fallback (TGJU free-market USD in Rials -> divide by 10 for Toman)
+      try {
+        const resp = await fetch('https://api.priceto.day/v1/latest/irr/usd', { cache: 'no-store' });
+        if (resp && resp.ok) {
+          const data = await resp.json();
+          const rawIrr = Number(data && data.price) || 0;
+          const toman = Math.round(rawIrr / 10);
+          if (toman >= 10000 && toman <= 50000000) return toman;
+        }
+      } catch (e) {}
+      return 0;
+    }
+
+    async function fetchLiveUsdRateSilently(force = false, showNotice = false) {
       if (liveUsdFetchInFlight) return;
       if (!currentUserSession || !currentUserSession.token) return;
       if (!getCurrentUserAllowedTabs().includes('inventory')) return;
-      if (!force && (Date.now() - lastLiveUsdFetchTs < 180000)) return;
+      const curSavedRate = Number(appState?.settings?.usdExchangeRate) || 0;
+      const needsRefresh = force || curSavedRate <= 100000 || (Date.now() - lastLiveUsdFetchTs >= 180000);
+      if (!needsRefresh) return;
+
       const url = getStoredCloudApiUrl();
       const syncSess = getEffectiveSyncSession();
-      if (!url || !syncSess || !syncSess.username || !syncSess.token) return;
-
       liveUsdFetchInFlight = true;
+      let fetchedRate = 0;
+
       try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'getUsdRate',
-            username: syncSess.username,
-            token: syncSess.token,
-            force: Boolean(force)
-          })
-        });
-        const data = await res.json();
-        if (data && data.ok && Number(data.liveUsdRate) >= 10000) {
-          applyLiveUsdRateSilently(Number(data.liveUsdRate));
+        if (url && syncSess && syncSess.username && syncSess.token) {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'getUsdRate',
+              username: syncSess.username,
+              token: syncSess.token,
+              force: Boolean(force)
+            })
+          });
+          const data = await res.json();
+          if (data && data.ok && Number(data.liveUsdRate) >= 10000) {
+            fetchedRate = Number(data.liveUsdRate);
+          }
         }
-      } catch (e) {
-        // Silent background crawl: never alert or disturb the user if offline
-      } finally {
-        liveUsdFetchInFlight = false;
+      } catch (e) {}
+
+      // If server returned 0 (e.g. Cloudflare blocked Apps Script or old deployment), use CORS-enabled browser fallback
+      if (fetchedRate < 10000) {
+        fetchedRate = await fetchLiveUsdRateFromBrowserFallback();
       }
+
+      if (fetchedRate >= 10000) {
+        applyLiveUsdRateSilently(fetchedRate);
+        if (showNotice) {
+          showToast(`نرخ لحظه‌ای دلار بروزرسانی شد: ${formatCurrency(fetchedRate)} تومان`);
+        }
+      } else if (showNotice) {
+        showToast('دریافت نرخ لحظه‌ای دلار ناموفق بود؛ می‌توانید نرخ را به صورت دستی وارد کنید.', 'error');
+      }
+
+      liveUsdFetchInFlight = false;
     }
 
         // REMOTE SERVER SYNC ENGINE (v8.0 Queue-Safe, Merge-First & Anti-Wipeout)
@@ -8396,6 +8465,10 @@ ${escapeHtml(m.summary || '')}</div>
         saveAppState(false, false);
         renderInventoryView();
         showToast(`نرخ مرجع دلار روز به ${formatCurrency(rate)} تومان تغییر یافت.`);
+      });
+
+      document.getElementById('btnRefreshLiveUsd')?.addEventListener('click', () => {
+        fetchLiveUsdRateSilently(true, true);
       });
 
       document.getElementById('filterInventoryCategory').addEventListener('change', renderInventoryView);
