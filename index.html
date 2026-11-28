@@ -870,7 +870,7 @@
             <span class="font-bold text-emerald-700 dark:text-emerald-300">💵 نرخ مرجع دلار روز:</span>
             <input type="number" id="invUsdRateInput" value="68000" min="1000" step="500" dir="ltr" class="w-24 text-center font-mono font-extrabold rounded px-1.5 py-0.5 text-xs" title="نرخ تبدیل دلار به تومان برای محاسبه ارزش روز و جایگزینی قطعات" />
             <span class="text-[10px] muted-text">تومان</span>
-            <button type="button" id="btnRefreshLiveUsd" class="themed-btn px-1.5 py-0.5 rounded text-[11px] font-bold" title="بروزرسانی لحظه‌ای نرخ دلار از الان‌چند / بازار آزاد">🔄</button>
+            <button type="button" id="btnRefreshLiveUsd" class="themed-btn px-1.5 py-0.5 rounded text-[11px] font-bold inline-flex items-center justify-center" title="بروزرسانی لحظه‌ای نرخ دلار از الان‌چند"><span id="usdRefreshIcon" class="inline-block">🔄</span></button>
           </div>
 
           <!-- Sub-View Switcher -->
@@ -7032,21 +7032,25 @@ ${escapeHtml(m.summary || '')}</div>
         throw new Error('Invalid priceto.day rate');
       };
 
-      // Stage 1: Race AllOrigins proxy (Alanchand FA) + Direct Alanchand FA + priceto.day simultaneously -> fastest valid wins!
+      // Stage 1: Fetch Alanchand FA directly & via AllOrigins proxy in parallel (exact Alanchand sell rate)
       try {
         return await Promise.any([
-          tryHtmlUrl('https://api.allorigins.win/raw?url=' + encodeURIComponent(ALANCHAND_FA)),
           tryHtmlUrl(ALANCHAND_FA),
-          tryPricetoDay()
+          tryHtmlUrl('https://api.allorigins.win/raw?url=' + encodeURIComponent(ALANCHAND_FA))
         ]);
       } catch (e) {}
 
-      // Stage 2: Secondary fallbacks (AllOrigins Alanchand EN + corsproxy.io Alanchand FA)
+      // Stage 2: Alanchand fallback mirrors (AllOrigins EN + corsproxy.io FA)
       try {
         return await Promise.any([
           tryHtmlUrl('https://api.allorigins.win/raw?url=' + encodeURIComponent(ALANCHAND_EN)),
           tryHtmlUrl('https://corsproxy.io/?url=' + encodeURIComponent(ALANCHAND_FA))
         ]);
+      } catch (e) {}
+
+      // Stage 3: Last-resort fallback ONLY if Alanchand itself is unreachable
+      try {
+        return await tryPricetoDay();
       } catch (e) {}
 
       return 0;
@@ -7098,7 +7102,9 @@ ${escapeHtml(m.summary || '')}</div>
       if (!needsRefresh) return;
 
       const refreshBtn = document.getElementById('btnRefreshLiveUsd');
-      if (refreshBtn) refreshBtn.classList.add('animate-spin');
+      const refreshIcon = document.getElementById('usdRefreshIcon');
+      if (refreshBtn) refreshBtn.disabled = true;
+      if (refreshIcon) refreshIcon.classList.add('animate-spin');
 
       liveUsdFetchInFlight = true;
       try {
@@ -7106,14 +7112,15 @@ ${escapeHtml(m.summary || '')}</div>
         if (fetchedRate >= 10000) {
           applyLiveUsdRateSilently(fetchedRate, true);
           if (showNotice) {
-            showToast(`نرخ لحظه‌ای دلار بروزرسانی شد: ${formatCurrency(fetchedRate)} تومان`);
+            showToast(`نرخ لحظه‌ای دلار از الان‌چند بروزرسانی شد: ${formatCurrency(fetchedRate)} تومان`);
           }
         } else if (showNotice) {
-          showToast('دریافت نرخ لحظه‌ای دلار ناموفق بود؛ می‌توانید نرخ را به صورت دستی وارد کنید.', 'error');
+          showToast('دریافت نرخ لحظه‌ای دلار از الان‌چند ناموفق بود؛ می‌توانید نرخ را به صورت دستی وارد کنید.', 'error');
         }
       } finally {
         liveUsdFetchInFlight = false;
-        if (refreshBtn) refreshBtn.classList.remove('animate-spin');
+        if (refreshBtn) refreshBtn.disabled = false;
+        if (refreshIcon) refreshIcon.classList.remove('animate-spin');
       }
     }
 
@@ -7325,10 +7332,9 @@ ${escapeHtml(m.summary || '')}</div>
           if (data.newToken && currentUserSession) {
             updateActiveSessionToken(data.newToken, data.tokenExpiresAt);
           }
-          if (Number(data.liveUsdRate) >= 10000) {
+          if (Number(data.liveUsdRate) >= 10000 && lastLiveUsdFetchTs === 0) {
             data.state.settings = data.state.settings || {};
             data.state.settings.usdExchangeRate = Number(data.liveUsdRate);
-            lastLiveUsdFetchTs = Date.now();
           }
           if (data.userPermissions && currentUserSession && !adminOriginalSession) {
             currentUserSession.role = data.userPermissions.role || currentUserSession.role;
@@ -7518,7 +7524,6 @@ ${escapeHtml(m.summary || '')}</div>
               if (Number(data.liveUsdRate) >= 10000) {
                 data.state.settings = data.state.settings || {};
                 data.state.settings.usdExchangeRate = Number(data.liveUsdRate);
-                lastLiveUsdFetchTs = Date.now();
               }
               const keepLogo = appState && appState.settings && appState.settings.customLogo;
               appState = normalizeState(data.state);
@@ -7853,7 +7858,7 @@ ${escapeHtml(m.summary || '')}</div>
         else btn.classList.remove('tab-active');
       });
       if (tabId === 'inventory') {
-        fetchLiveUsdRateSilently(false);
+        fetchLiveUsdRateSilently(true);
       }
     }
 
